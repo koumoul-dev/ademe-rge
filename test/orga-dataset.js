@@ -1,11 +1,12 @@
 const assert = require('assert').strict
 const { diffLines, updateOrgaDataset } = require('../lib/orga-dataset')
+const { toErrorsCSV } = require('../lib/error-report')
 
 const row = (siret, code, extra = {}) => ({ siret, code_qualification: code, nom_entreprise: 'not sent', particulier: true, lien_date_debut: '2024-01-01', ...extra })
 const line = (siret, code, extra = {}) => ({ _id: `${siret}-${code}`, siret, code_qualification: code, particulier: true, lien_date_debut: '2024-01-01', ...extra })
 
 const log = { info: async () => {}, warning: async () => {}, error: async () => {} }
-const fakeAxios = (dataset, pages = []) => {
+const fakeAxios = (dataset, pages = [], responses = []) => {
   const calls = []
   return {
     calls,
@@ -14,11 +15,26 @@ const fakeAxios = (dataset, pages = []) => {
       if (url === `api/v1/datasets/${dataset.id}`) return { data: dataset }
       return { data: pages.shift() }
     },
-    post: async (url, body) => {
-      calls.push(['post', url, body])
+    post: async (url, body, opts) => {
+      calls.push(['post', url, body, opts])
+      if (url.endsWith('/_bulk_lines') && responses.length) {
+        const data = responses.shift()
+        // like axios: a status refused by validateStatus throws
+        const status = data.nbErrors && !data.nbOk ? 400 : 200
+        if (!(opts?.validateStatus ?? (s => s < 300))(status)) throw new Error(`Request failed with status code ${status}`)
+        return { status, data }
+      }
+      if (url.endsWith('/metadata-attachments')) return { data: { name: body.get('attachment').name, size: 1 } }
       return { data: { nbOk: 1, nbErrors: 0, errors: [] } }
-    }
+    },
+    patch: async (url, body) => { calls.push(['patch', url, body]) },
+    delete: async (url) => { calls.push(['delete', url]) }
   }
+}
+const fakeWs = (event) => ({ waitFor: async (channel, filter) => { assert.ok(filter(event)); return event } })
+const attachedCSV = async (axios) => {
+  const upload = axios.calls.find(c => c[1].endsWith('/metadata-attachments'))
+  return upload && (await upload[2].get('attachment').text()).replace(/^\uFEFF/, '').split('\r\n').filter(Boolean)
 }
 
 describe('diffLines', () => {
@@ -55,31 +71,102 @@ describe('updateOrgaDataset', () => {
       { results: [line('1', 'A')], next: 'http://df/next' },
       { results: [line('2', 'B')] }
     ])
-    await updateOrgaDataset(axios, { id: 'd' }, [row('1', 'A'), row('3', 'C')], 'cnoa', log)
-    assert.deepEqual(axios.calls.map(c => c[1]), ['api/v1/datasets/d', 'api/v1/datasets/d/lines', 'http://df/next', 'api/v1/datasets/d/_bulk_lines'])
+    await updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A'), row('3', 'C')], 'cnoa', log)
+    assert.deepEqual(axios.calls.slice(0, 4).map(c => c[1]), ['api/v1/datasets/d', 'api/v1/datasets/d/lines', 'http://df/next', 'api/v1/datasets/d/_bulk_lines'])
     assert.deepEqual(axios.calls[3][2].map(op => op._action), ['createOrUpdate', 'delete'])
   })
 
   it('replaces every line of an editable dataset without the primary key', async () => {
     const axios = fakeAxios({ id: 'd', isRest: true })
-    await updateOrgaDataset(axios, { id: 'd' }, [row('1', 'A')], 'cnoa', log)
+    await updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A')], 'cnoa', log)
     assert.equal(axios.calls[1][1], 'api/v1/datasets/d/_bulk_lines?drop=true')
     assert.equal(axios.calls[1][2][0]._action, 'create')
   })
 
   it('refuses a dataset that is neither editable nor a file dataset', async () => {
     const axios = fakeAxios({ id: 'd', title: 'Virtuel', isVirtual: true })
-    await assert.rejects(updateOrgaDataset(axios, { id: 'd' }, [row('1', 'A')], 'cnoa', log), /ni éditable ni un jeu fichier/)
+    await assert.rejects(updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A')], 'cnoa', log), /ni éditable ni un jeu fichier/)
     assert.equal(axios.calls.length, 1)
   })
 
   it('uploads the whole file of a file dataset', async () => {
     const axios = fakeAxios({ id: 'd', file: { name: 'old.csv' } })
-    await updateOrgaDataset(axios, { id: 'd' }, [row('1', 'A')], 'cnoa', log)
+    await updateOrgaDataset(axios, fakeWs({ type: 'finalize-end' }), { id: 'd' }, [row('1', 'A')], 'cnoa', log)
     const [, url, form] = axios.calls[1]
     assert.equal(url, 'api/v1/datasets/d')
     const file = form.get('file')
     assert.equal(file.name, 'cnoa.csv')
     assert.equal((await file.text()).split('\n')[0], 'siret,telephone,email,site_internet,code_qualification,lien_date_debut,lien_date_fin,url_qualification,nom_certificat,particulier')
+  })
+
+  it('sends the upserts again in small chunks when data-fair does not detail every error, and attaches the report', async () => {
+    const rows = Array.from({ length: 120 }, (_, i) => row(String(i).padStart(14, '0'), 'A', { email: i < 60 ? 'bad' : 'ok@x.fr' }))
+    // wording of a real _bulk_lines error: the regex is repeated in parentheses
+    const emailError = (line) => ({ line, error: '/email doit correspondre au format "^[^@;]+@[^@;]+$" (^[^@;]+@[^@;]+$) (valeur : "bad")' })
+    const axios = fakeAxios({ id: 'd', isRest: true, primaryKey: ['siret', 'code_qualification'] }, [{ results: [] }], [
+      { nbOk: 60, nbErrors: 60, errors: Array.from({ length: 50 }, (_, i) => emailError(i)) },
+      { nbOk: 0, nbErrors: 50, errors: Array.from({ length: 50 }, (_, i) => emailError(i)) },
+      { nbOk: 40, nbErrors: 10, errors: Array.from({ length: 10 }, (_, i) => emailError(i)) },
+      { nbOk: 20, nbErrors: 0, errors: [] }
+    ])
+    await updateOrgaDataset(axios, null, { id: 'd' }, rows, 'cnoa', log)
+    assert.deepEqual(axios.calls.filter(c => c[1].endsWith('/_bulk_lines')).map(c => c[2].length), [120, 50, 50, 20])
+    const csv = await attachedCSV(axios)
+    assert.equal(csv[0], 'categorie;champ;siret;code_qualification;valeur;message;format_attendu')
+    assert.equal(csv.length, 61)
+    assert.equal(csv[1], 'Valeur au mauvais format;email;00000000000000;A;bad;n\'a pas le format attendu;"^[^@;]+@[^@;]+$"')
+    const [, , patch] = axios.calls.find(c => c[0] === 'patch')
+    assert.equal(patch.attachments[0].name, 'erreurs-cnoa.csv')
+    assert.match(patch.attachments[0].description, /Valeur au mauvais format : 60/)
+  })
+
+  it('reports duplicated rows and Sirene failures sorted by category', async () => {
+    const axios = fakeAxios({ id: 'd', isRest: true, primaryKey: ['siret', 'code_qualification'] }, [{ results: [] }], [
+      { nbOk: 1, nbErrors: 1, errors: [{ line: 1, error: 'enrichissement obligatoire en échec (_siret) : siret non trouvé' }] }
+    ])
+    await updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A'), row('1', 'A'), row('2', 'B')], 'cnoa', log)
+    const csv = await attachedCSV(axios)
+    assert.deepEqual(csv.slice(1).map(l => l.split(';').slice(0, 4).join(';')), [
+      'Doublon siret + code qualification;;1;A',
+      'Doublon siret + code qualification;;1;A',
+      'Enrichissement Sirene en échec (siret inconnu ou non diffusible);siret;2;B'
+    ])
+  })
+
+  it('reads the summary of the 400 answer when every line is rejected', async () => {
+    const axios = fakeAxios({ id: 'd', isRest: true, primaryKey: ['siret', 'code_qualification'] }, [{ results: [] }], [
+      { nbOk: 0, nbErrors: 1, errors: [{ line: 0, error: '/email doit correspondre au format "^x$" (^x$) (valeur : "bad")' }] }
+    ])
+    const { entries } = await updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A', { email: 'bad' })], 'cnoa', log)
+    assert.deepEqual(entries.map(e => [e.siret, e.champ, e.message, e.format_attendu]), [['1', 'email', 'n\'a pas le format attendu', '^x$']])
+  })
+
+  it('removes the previous report once the data is clean', async () => {
+    const axios = fakeAxios({ id: 'd', isRest: true, primaryKey: ['siret', 'code_qualification'], attachments: [{ name: 'notice.pdf' }, { name: 'erreurs-cnoa.csv' }] }, [{ results: [] }])
+    await updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A')], 'cnoa', log)
+    assert.deepEqual(axios.calls.find(c => c[0] === 'patch')[2], { attachments: [{ name: 'notice.pdf' }] })
+    assert.equal(axios.calls.find(c => c[0] === 'delete')[1], 'api/v1/datasets/d/metadata-attachments/erreurs-cnoa.csv')
+  })
+
+  it('turns the diagnostic of a rejected file into the same report', async () => {
+    const axios = fakeAxios({ id: 'd', file: { name: 'old.csv' } })
+    const get = axios.get
+    axios.get = async (url, opts) => url.endsWith('/validation-diagnostic.csv')
+      ? { data: '\uFEFFline,error_type,field,message,raw_value\n2,validation,telephone,"doit correspondre au format ""tel""",123\n1,extension,_siret,siret non trouvé,\n' }
+      : get(url, opts)
+    await updateOrgaDataset(axios, fakeWs({ type: 'validation-error', hasDiagnosticFile: true, data: '2 lignes en erreur' }), { id: 'd' }, [row('1', 'A'), row('2', 'B')], 'cnoa', log)
+    const csv = await attachedCSV(axios)
+    assert.deepEqual(csv.slice(1), [
+      'Enrichissement Sirene en échec (siret inconnu ou non diffusible);siret;1;A;1;siret non trouvé;',
+      'Valeur au mauvais format;telephone;2;B;123;"doit correspondre au format ""tel""";'
+    ])
+  })
+})
+
+describe('toErrorsCSV', () => {
+  it('opens in columns in a French Excel', () => {
+    const csv = toErrorsCSV([{ categorie: 'Autre erreur', champ: '', message: 'a;b' }])
+    assert.ok(csv.startsWith('\uFEFFcategorie;'))
+    assert.ok(csv.endsWith('Autre erreur;;;;;"a;b";\r\n'))
   })
 })

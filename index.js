@@ -1,7 +1,22 @@
 // main execution method
 const { prepareAxiosError, getHttpErrorMessage } = require('./lib/utils')
+const { sendOrganismMails } = require('./lib/mail')
 
-exports.run = async ({ pluginConfig, processingConfig, processingId, dir, axios, log, patchConfig, sendMail }) => {
+exports.run = async (context) => {
+  // mails are sent at the end, one per organism, even when the run fails after moving a rejected delivery
+  const notifications = new Map()
+  const notification = (folder) => notifications.get(folder) ?? notifications.set(folder, {}).get(folder)
+  const contacts = {}
+  try {
+    await run(context, notification, contacts)
+  } finally {
+    if (context.processingConfig.datasetMode !== 'check') {
+      await sendOrganismMails(notifications, contacts, context.sendMail, context.log)
+    }
+  }
+}
+
+const run = async ({ pluginConfig, processingConfig, processingId, dir, axios, ws, log, patchConfig }, notification, contacts) => {
   const fs = require('fs-extra')
   const path = require('path')
 
@@ -28,7 +43,7 @@ exports.run = async ({ pluginConfig, processingConfig, processingId, dir, axios,
   await log.info(`${qualifDomaineLines.length} lignes dans les données de référence "${processingConfig.datasetLienDomaineQualif.title}"`)
   if (!processingConfig.datasetContactsOrganismes) throw new Error('La configuration ne contient pas de lien vers un jeu de données "Contacts organismes"')
   const contactsOrganismesLines = (await axios.get(`api/v1/datasets/${processingConfig.datasetContactsOrganismes.id}/lines`, { params: { size: 10000 } })).data.results
-  const contactsOrganismes = contactsOrganismesLines.reduce((a, ca) => { a[ca.ORGANISME] = ca; return a }, {})
+  for (const contact of contactsOrganismesLines) (contacts[contact.ORGANISME] ??= []).push(contact)
   await log.info(`${contactsOrganismesLines.length} lignes dans les données de référence "${processingConfig.datasetContactsOrganismes.title}"`)
   if (processingConfig.datasetLandingZone && processingConfig.datasetMode !== 'check') {
     await log.info(`synchronisation des fichers déposés sur le jeu de données "${processingConfig.datasetLandingZone.title}"`)
@@ -36,7 +51,7 @@ exports.run = async ({ pluginConfig, processingConfig, processingId, dir, axios,
   }
 
   // read .tar.gz uploaded by partners, and move content to archive if it is valid  or error folder otherwise
-  const { downloadAndValidate, moveToFtp, sendValidationErrors } = require('./lib/import-validate')
+  const { downloadAndValidate, moveToFtp } = require('./lib/import-validate')
   for (const folder of processingConfig.folders) {
     await log.step(`Import et validation du répertoire ${folder}`)
     await log.info('récupération de la liste des fichiers dans le répertoire')
@@ -45,9 +60,7 @@ exports.run = async ({ pluginConfig, processingConfig, processingId, dir, axios,
     const csvs = files.map(f => f.name).filter(f => ['entreprises.csv', 'qualifications.csv', 'liens.csv'].includes(f))
     if (csvs.length) {
       const errors = await downloadAndValidate(ftp, dir, folder, csvs, pluginConfig.ftpBasePath, log)
-      if (errors.length && processingConfig.datasetMode !== 'check') {
-        await sendValidationErrors(folder, contactsOrganismes, errors, log, sendMail)
-      }
+      if (errors.length) notification(folder).ftpErrors = errors
       if (processingConfig.datasetMode !== 'check') {
         await moveToFtp(ftp, dir, folder, !!errors.length, pluginConfig.ftpBasePath, log)
       }
@@ -140,7 +153,8 @@ exports.run = async ({ pluginConfig, processingConfig, processingId, dir, axios,
       if (idx === days.length - 1 && orgaDataset) {
         await log.info(`Mise à jour du jeu de données : ${orgaDataset.title}`)
         try {
-          await updateOrgaDataset(axios, orgaDataset, Object.values(state), folder, log)
+          const report = await updateOrgaDataset(axios, ws, orgaDataset, Object.values(state), folder, log)
+          if (report?.entries.length) notification(folder).report = report
         } catch (_err) {
           await log.error('Erreur lors du chargement du fichier')
           const err = prepareAxiosError(_err)

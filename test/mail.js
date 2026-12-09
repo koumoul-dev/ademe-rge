@@ -29,7 +29,6 @@ describe('organism mail', () => {
     assert.match(mail.text, /Le traitement des données RGE évolue/)
     assert.match(mail.text, /Les lignes en erreur n'ont pas été reprises dans la nouvelle version\./)
     assert.match(mail.text, /Un envoi propre à la transition/)
-    assert.match(organismMail('cnoa', contacts, { report: { dataset: { title: 'RGE CNOA' }, entries } }).text, /Le fichier n'a pas été accepté/)
     assert.match(mail.attachments[0].content, /^\uFEFFcategorie;champ;siret/)
   })
 

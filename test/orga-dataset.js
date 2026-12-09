@@ -31,7 +31,8 @@ const fakeAxios = (dataset, pages = [], responses = []) => {
     delete: async (url) => { calls.push(['delete', url]) }
   }
 }
-const fakeWs = (event) => ({ waitFor: async (channel, filter) => { assert.ok(filter(event)); return event } })
+// one journal event per upload
+const fakeWs = (...events) => ({ waitFor: async (channel, filter) => { const event = events.shift(); assert.ok(filter(event)); return event } })
 const attachedCSV = async (axios) => {
   const upload = axios.calls.find(c => c[1].endsWith('/metadata-attachments'))
   return upload && (await upload[2].get('attachment').text()).replace(/^\uFEFF/, '').split('\r\n').filter(Boolean)
@@ -92,8 +93,9 @@ describe('updateOrgaDataset', () => {
   it('uploads the whole file of a file dataset', async () => {
     const axios = fakeAxios({ id: 'd', file: { name: 'old.csv' } })
     await updateOrgaDataset(axios, fakeWs({ type: 'finalize-end' }), { id: 'd' }, [row('1', 'A')], 'cnoa', log)
-    const [, url, form] = axios.calls[1]
+    const [, url, form, opts] = axios.calls[1]
     assert.equal(url, 'api/v1/datasets/d')
+    assert.deepEqual(opts.params, { draft: 'compatibleOrCancel' })
     const file = form.get('file')
     assert.equal(file.name, 'cnoa.csv')
     assert.equal((await file.text()).split('\n')[0], 'siret,telephone,email,site_internet,code_qualification,lien_date_debut,lien_date_fin,url_qualification,nom_certificat,particulier')
@@ -148,18 +150,45 @@ describe('updateOrgaDataset', () => {
     assert.equal(axios.calls.find(c => c[0] === 'delete')[1], 'api/v1/datasets/d/metadata-attachments/erreurs-cnoa.csv')
   })
 
-  it('turns the diagnostic of a rejected file into the same report', async () => {
+  const rejectedFile = (rows, diagnostic, ...events) => {
     const axios = fakeAxios({ id: 'd', file: { name: 'old.csv' } })
     const get = axios.get
-    axios.get = async (url, opts) => url.endsWith('/validation-diagnostic.csv')
-      ? { data: '\uFEFFline,error_type,field,message,raw_value\n2,validation,telephone,"doit correspondre au format ""tel""",123\n1,extension,_siret,siret non trouvé,\n' }
-      : get(url, opts)
-    await updateOrgaDataset(axios, fakeWs({ type: 'validation-error', hasDiagnosticFile: true, data: '2 lignes en erreur' }), { id: 'd' }, [row('1', 'A'), row('2', 'B')], 'cnoa', log)
+    axios.get = async (url, opts) => url.endsWith('/cancelled-draft-diagnostic.csv') ? { data: diagnostic } : get(url, opts)
+    const ws = fakeWs({ type: 'draft-cancelled', hasDiagnosticFile: true, data: 'automatic cancellation' }, ...events)
+    return { axios, run: () => updateOrgaDataset(axios, ws, { id: 'd' }, rows, 'cnoa', log) }
+  }
+  const uploadedSirets = (axios) => Promise.all(axios.calls.filter(c => c[0] === 'post' && c[1] === 'api/v1/datasets/d')
+    .map(async c => (await c[2].get('file').text()).trim().split('\n').slice(1).map(l => l.split(',')[0])))
+
+  it('turns the diagnostic of a rejected file into the same report and sends the file again without the refused lines', async () => {
+    const { axios, run } = rejectedFile([row('1', 'A'), row('2', 'B'), row('3', 'C')],
+      '﻿line,error_type,field,message,raw_value\n2,validation,telephone,"doit correspondre au format ""tel""",123\n1,extension,_siret,siret non trouvé,\n',
+      { type: 'draft-validated' })
+    await run()
+    assert.deepEqual(await uploadedSirets(axios), [['1', '2', '3'], ['3']])
     const csv = await attachedCSV(axios)
     assert.deepEqual(csv.slice(1), [
       'Enrichissement Sirene en échec (siret inconnu ou non diffusible);siret;1;A;1;siret non trouvé;',
       'Valeur au mauvais format;telephone;2;B;123;"doit correspondre au format ""tel""";'
     ])
+  })
+
+  it('keeps the last of duplicated rows of a file and never sends an empty file', async () => {
+    const { axios, run } = rejectedFile([row('1', 'A', { email: 'first' }), row('1', 'A', { email: 'bad' })],
+      '﻿line,error_type,field,message,raw_value\n1,validation,email,format,bad\n')
+    const { entries } = await run()
+    assert.deepEqual(await uploadedSirets(axios), [['1']])
+    assert.deepEqual(entries.map(e => [e.categorie, e.valeur]), [
+      ['Doublon siret + code qualification', ''],
+      ['Doublon siret + code qualification', ''],
+      ['Valeur au mauvais format', 'bad']
+    ])
+  })
+
+  it('fails when data-fair cancels the file without a diagnostic', async () => {
+    const axios = fakeAxios({ id: 'd', file: { name: 'old.csv' } })
+    const ws = fakeWs({ type: 'draft-cancelled', data: 'automatic cancellation' })
+    await assert.rejects(updateOrgaDataset(axios, ws, { id: 'd' }, [row('1', 'A')], 'cnoa', log), /a annulé le fichier/)
   })
 })
 

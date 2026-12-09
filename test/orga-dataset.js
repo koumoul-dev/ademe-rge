@@ -122,16 +122,24 @@ describe('updateOrgaDataset', () => {
     assert.match(patch.attachments[0].description, /Valeur au mauvais format : 60/)
   })
 
-  it('reports duplicated rows and Sirene failures sorted by category', async () => {
+  it('reports duplicated rows, Sirene and nomenclature failures sorted by category', async () => {
     const axios = fakeAxios({ id: 'd', isRest: true, primaryKey: ['siret', 'code_qualification'] }, [{ results: [] }], [
-      { nbOk: 1, nbErrors: 1, errors: [{ line: 1, error: 'enrichissement obligatoire en échec (_siret) : siret non trouvé' }] }
+      {
+        nbOk: 1,
+        nbErrors: 2,
+        errors: [
+          { line: 1, error: 'enrichissement obligatoire en échec (_siret_infos) : siret non trouvé' },
+          { line: 2, error: 'enrichissement obligatoire en échec (_rge_domaine-qualification) : code non trouvé' }
+        ]
+      }
     ])
-    await updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A'), row('1', 'A'), row('2', 'B')], 'cnoa', log)
+    await updateOrgaDataset(axios, null, { id: 'd' }, [row('1', 'A'), row('1', 'A'), row('2', 'B'), row('3', 'Z')], 'cnoa', log)
     const csv = await attachedCSV(axios)
     assert.deepEqual(csv.slice(1).map(l => l.split(';').slice(0, 4).join(';')), [
       'Doublon siret + code qualification;;1;A',
       'Doublon siret + code qualification;;1;A',
-      'Enrichissement Sirene en échec (siret inconnu ou non diffusible);siret;2;B'
+      'Enrichissement Sirene en échec (siret inconnu ou non diffusible);siret;2;B',
+      'Code qualification inconnu de la nomenclature;code_qualification;3;Z'
     ])
   })
 
@@ -162,13 +170,14 @@ describe('updateOrgaDataset', () => {
 
   it('turns the diagnostic of a rejected file into the same report and sends the file again without the refused lines', async () => {
     const { axios, run } = rejectedFile([row('1', 'A'), row('2', 'B'), row('3', 'C')],
-      '﻿line,error_type,field,message,raw_value\n2,validation,telephone,"doit correspondre au format ""tel""",123\n1,extension,_siret,siret non trouvé,\n',
+      '﻿line,error_type,field,message,raw_value\n2,validation,telephone,"doit correspondre au format ""tel""",123\n1,extension,_siret_infos,siret non trouvé,\n3,extension,_rge_domaine-qualification,code non trouvé,\n',
       { type: 'draft-validated' })
     await run()
-    assert.deepEqual(await uploadedSirets(axios), [['1', '2', '3'], ['3']])
+    assert.deepEqual(await uploadedSirets(axios), [['1', '2', '3']])
     const csv = await attachedCSV(axios)
     assert.deepEqual(csv.slice(1), [
       'Enrichissement Sirene en échec (siret inconnu ou non diffusible);siret;1;A;1;siret non trouvé;',
+      'Code qualification inconnu de la nomenclature;code_qualification;3;C;C;code non trouvé;',
       'Valeur au mauvais format;telephone;2;B;123;"doit correspondre au format ""tel""";'
     ])
   })

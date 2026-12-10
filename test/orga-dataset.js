@@ -5,7 +5,7 @@ const { toErrorsCSV } = require('../lib/error-report')
 const row = (siret, code, extra = {}) => ({ siret, code_qualification: code, nom_entreprise: 'not sent', particulier: true, lien_date_debut: '2024-01-01', ...extra })
 const line = (siret, code, extra = {}) => ({ _id: `${siret}-${code}`, siret, code_qualification: code, particulier: true, lien_date_debut: '2024-01-01', ...extra })
 
-const log = { info: async () => {}, warning: async () => {}, error: async () => {} }
+const log = { info: async () => {}, debug: async () => {}, warning: async () => {}, error: async () => {} }
 const fakeAxios = (dataset, pages = [], responses = []) => {
   const calls = []
   return {

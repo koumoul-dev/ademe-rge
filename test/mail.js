@@ -9,7 +9,7 @@ const ftpErrors = [
   'la livraison ne contient pas de fichier qualifications.csv'
 ]
 const entries = [{ categorie: 'Valeur au mauvais format', champ: 'email', siret: '1', code_qualification: 'A', valeur: 'bad', message: 'format' }]
-const log = { info: async () => {}, error: async () => {} }
+const log = { step: async () => {}, info: async () => {}, error: async () => {} }
 
 describe('organism mail', () => {
   it('counts the FTP validation errors by file and keeps their text attachment', () => {
@@ -30,6 +30,13 @@ describe('organism mail', () => {
     assert.match(mail.text, /Les lignes en erreur n'ont pas été reprises dans la nouvelle version\./)
     assert.match(mail.text, /Un envoi propre à la transition/)
     assert.match(mail.attachments[0].content, /^\uFEFFcategorie;champ;siret/)
+  })
+
+  it('reminds the errors of the last delivery when there is no new one', () => {
+    const mail = organismMail('cnoa', contacts, { report: { entries, day: '2026-12-03', reminder: true } })
+    assert.match(mail.subject, /^Données RGE cnoa : 1 erreur toujours à corriger pour la nouvelle version$/)
+    assert.match(mail.text, /Aucune nouvelle livraison n'a été reçue depuis celle du 03\/12\/2026\./)
+    assert.doesNotMatch(mail.text, /a bien été importée/)
   })
 
   it('gathers both subjects in a single mail with both attachments', () => {

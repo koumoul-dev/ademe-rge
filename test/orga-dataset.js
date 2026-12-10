@@ -1,5 +1,5 @@
 const assert = require('assert').strict
-const { diffLines, updateOrgaDataset } = require('../lib/orga-dataset')
+const { diffLines, bulkChunks, updateOrgaDataset } = require('../lib/orga-dataset')
 const { toErrorsCSV } = require('../lib/error-report')
 
 const row = (siret, code, extra = {}) => ({ siret, code_qualification: code, nom_entreprise: 'not sent', particulier: true, lien_date_debut: '2024-01-01', ...extra })
@@ -63,6 +63,16 @@ describe('diffLines', () => {
     const rows = [row('1', 'A', { email: 'first@x.fr' }), row('1', 'A', { email: 'last@x.fr' })]
     const { stats } = diffLines([line('1', 'A', { email: 'last@x.fr' })], rows)
     assert.deepEqual(stats, { upserted: 0, deleted: 0, unmodified: 1, duplicates: 1 })
+  })
+})
+
+describe('bulkChunks', () => {
+  it('keeps every request under the size data-fair processes in memory', () => {
+    const ops = Array.from({ length: 2500 }, (_, i) => ({ _action: 'createOrUpdate', siret: String(i).padStart(14, '0'), code_qualification: 'Q1', site_internet: 'https://www.entreprise-é.fr/'.padEnd(200, 'x') }))
+    const chunks = bulkChunks(ops)
+    assert.deepEqual(chunks.flat(), ops)
+    for (const chunk of chunks) assert.ok(Buffer.byteLength(JSON.stringify(chunk)) <= 190000)
+    assert.ok(chunks.length > 3)
   })
 })
 
